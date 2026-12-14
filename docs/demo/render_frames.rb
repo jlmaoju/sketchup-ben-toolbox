@@ -12,7 +12,7 @@ module BenToolboxDemo
     end
     # Refresh these when the updated script is loaded in the same Ruby console.
     remove_const(:DEMOS) if const_defined?(:DEMOS, false)
-    DEMOS = %w[hero offset fillet trim extrudesrf project divide setpt boundingbox
+    DEMOS = %w[hero offset fillet trim extrudecrv extrudesrf project divide setpt boundingbox
                join length area union intersection cutters].freeze
     remove_const(:COLORS) if const_defined?(:COLORS, false)
     COLORS = {
@@ -193,10 +193,12 @@ module BenToolboxDemo
       puts "#{name}: #{@report['demos'][name]['status']}，#{@frames.size} 帧，#{elapsed.round(1)} 秒#{detail}"
     end
 
-    def capture(command, subtitle, duration_ms = 80)
+    def capture(command, subtitle, duration_ms = 80, rebuild: true)
       check_model
-      @has_strokes = false
-      edit('搭建帧') { clear_geometry }
+      if rebuild
+        @has_strokes = false
+        edit('搭建帧') { clear_geometry }
+      end
       step_subtitle = yield
       subtitle ||= step_subtitle
       file = format('%04d.png', @frames.length + 1)
@@ -222,9 +224,9 @@ module BenToolboxDemo
       ops::Context.vec(p(x, y, z))
     end
 
-    def camera(target:, height:, plan: false)
+    def camera(target:, height:, plan: false, oblique: [5400, -9600, 6100])
       focus = p(*target)
-      offset = plan ? p(0, 0, 12000) : p(5400, -9600, 6100)
+      offset = plan ? p(0, 0, 12000) : p(*oblique)
       eye = focus.offset(Geom::Vector3d.new(*offset.to_a))
       up = plan ? Geom::Vector3d.new(0, 1, 0) : Geom::Vector3d.new(0, 0, 1)
       camera = Sketchup::Camera.new(eye, focus, up, false)
@@ -291,6 +293,7 @@ module BenToolboxDemo
       end
       edges.each { |edge| edge.hidden = true } if hide_edges
       @has_strokes = true
+      strokes
     end
 
     def rectangle(x1, y1, x2, y2, z = 0)
@@ -435,68 +438,143 @@ module BenToolboxDemo
     end
 
     def demo_trim
-      camera(target: [0, 0, 0], height: 4500, plan: true)
-      outline = [p(-1270, -610), p(-650, -1020), p(1070, -1020), p(1350, -540),
-                 p(1350, 790), p(-1270, 790)]
-      capture('Trim', '从一张平面开始', STEP_HOLD_MS) do
-        edit('修剪输入') { tint(face(entities, rectangle(-2400, -1540, 2400, 1540)), :surface) }
+      camera(target: [0, 0, 0], height: 3850, plan: true)
+      center_x = -1690
+      circle = Array.new(24) do |index|
+        angle = 2 * Math::PI * index / 24
+        p(center_x + 620 * Math.cos(angle), -80 + 620 * Math.sin(angle))
       end
-      [false, true].each do |cut|
-        phrase = cut ? '点击闭环内部，移除该区域并保留外侧的面' : '用面内的闭合边链作切割边界'
-        capture('Trim', phrase, STEP_HOLD_MS) do
-          input, cutters = edit('面与切割边') do
-            surface = tint(face(entities, rectangle(-2400, -1540, 2400, 1540)), :surface)
-            # The builder adds coplanar cutter edges without splitting the input face.
-            boundary = []
-            entities.build do |builder|
-              (outline + [outline.first]).each_cons(2) { |a, b| boundary << builder.add_edge(a, b) }
+      outlines = [circle, rectangle(-580, -760, 540, 610),
+                  [p(1050, -500), p(1690, -770), p(2280, -240), p(2000, 650), p(1150, 470)]]
+      surface = rings = guides = nil
+      capture('Trim', '从一张完整的平面开始', STEP_HOLD_MS) do
+        surface = edit('修剪输入') { tint(face(entities, rectangle(-2580, -1370, 2580, 1370)), :surface) }
+      end
+      capture('Trim', '圆形、矩形和五边形的蓝色边界一起用作切割边', STEP_HOLD_MS, rebuild: false) do
+        edit('添加三组切割边') do
+          # The builder adds coplanar cutter edges without splitting the input face.
+          entities.build do |builder|
+            rings = outlines.map do |outline|
+              (outline + [outline.first]).each_cons(2).map { |a, b| builder.add_edge(a, b) }
             end
-            boundary.each { |edge| tint(edge, :result) }
-            [surface, boundary]
           end
-          next unless cut
-
-          result = ops::Trim.run(@model, input, vec(0, 0), cutters)
+          guides = rings.map { |ring| draw_strokes(ring, :input, hide_edges: false) }
+        end
+      end
+      cutters = rings.flatten
+      steps = [
+        [vec(center_x, -80), '点圆形内部，留下第一个孔'],
+        [vec(-20, -75), '重新执行 Trim，点矩形内部挖出第二个孔'],
+        [vec(1640, -70), '复用切割边修剪五边形，共留下三个孔']
+      ]
+      steps.each_with_index do |(point, subtitle), index|
+        capture('Trim', subtitle, STEP_HOLD_MS, rebuild: false) do
+          # The tool finishes after each successful pick. Reuse the cutters on the rebuilt face.
+          result = ops::Trim.run(@model, surface, point, cutters)
           kept = result.data.fetch(:faces)
-          unless kept.size == 1 && kept.first.loops.size == 2 && result.data.fetch(:removed_area).positive?
-            raise 'Trim 未在面内生成预期的孔'
+          surface = kept.first
+          unless kept.size == 1 && surface.loops.size == index + 2 && result.data.fetch(:removed_area).positive? &&
+                 cutters.all?(&:valid?)
+            raise "Trim 未保留预期的 #{index + 1} 个孔及切割边"
+          end
+
+          edit('已完成的孔着色') do
+            guides[index].erase!
+            draw_strokes(rings[index], :result, hide_edges: false)
+          end
+        end
+      end
+    end
+
+    def demo_extrudecrv
+      camera(target: [0, 0, 1050], height: 3650)
+      endpoints = [p(-2060, -210), p(1840, 360)]
+      capture('ExtrudeCrv', '选取一条开放直边', 850) do
+        edit('开放直边') { draw_strokes([entities.add_line(*endpoints)], :input) }
+      end
+      [230, 475, 720, 980, 1260, 1550, 1840, 2150].each do |distance|
+        capture('ExtrudeCrv', '沿当前坐标轴 Z 拉伸，直边扫成一张橙色平面', 100) do
+          edge = edit('开放直边') { entities.add_line(*endpoints) }
+          data = ops::ExtrudeCrv.run(@model, [edge], distance: inches(distance), direction: :axes,
+                                    cap: false, grouped: true).data
+          groups = data.fetch(:groups)
+          faces = groups.fetch(0).entities.grep(Sketchup::Face)
+          unless groups.size == 1 && faces.size == 1 && data.fetch(:solids).zero? && edge.valid?
+            raise '单条开放直边未拉伸为一张面'
+          end
+
+          edit('单线拉伸着色') do
+            tint(faces.first, :result)
+            draw_strokes([edge], :input)
           end
         end
       end
     end
 
     def demo_extrudesrf
-      camera(target: [0, 0, 810], height: 4750)
-      capture('ExtrudeSrf', '从模型根层级取用群组内的顶面', 750) { nested_face }
-      [180, 355, 550, 765, 995, 1240, 1495, 1750].each do |distance|
-        capture('ExtrudeSrf', '沿所选顶面的法线拉伸，结果输出到当前层级') do
-          pick = nested_face
-          result = ops::ExtrudeSrf.run(@model, [pick], distance: inches(distance), direction: :normal,
+      camera(target: [35, 0, 1110], height: 5400, oblique: [3000, -10800, 7900])
+      capture('ExtrudeSrf', '在嵌套群组内选取蓝色的两个斜面和一个竖直侧面', 950) { nested_extrusion_picks }
+      distances = [180, 355, 540, 730, 925, 1130, 1330, 1530]
+      distances.each do |distance|
+        subtitle = if distance == distances.last
+                     '两处斜向上、一处水平，结果都在当前编辑层级'
+                   else
+                     '三个面各沿自身法线拉伸，橙色结果向不同方向延伸'
+                   end
+        capture('ExtrudeSrf', subtitle, 100) do
+          picks = nested_extrusion_picks
+          result = ops::ExtrudeSrf.run(@model, picks, distance: inches(distance), direction: :normal,
                                        cap: true, grouped: true, delete_input: false)
-          group = result.data.fetch(:groups).fetch(0)
-          raise '面拉伸未生成封闭体或输入已被删除' unless group.manifold? && pick.face.valid?
+          groups = result.data.fetch(:groups)
+          unless groups.size == picks.size && groups.all?(&:manifold?) && picks.all? { |pick| pick.face.valid? }
+            raise '面拉伸未形成三个封闭体，或输入面丢失'
+          end
 
           edit('面拉伸着色') do
-            tint(group, :result)
-            group.entities.grep(Sketchup::Face).each { |surface| tint(surface, :result) }
+            groups.each do |group|
+              group.entities.grep(Sketchup::Face).each { |surface| tint(surface, :result) }
+            end
           end
         end
       end
     end
 
-    def nested_face
-      edit('嵌套群组与顶面') do
+    def nested_extrusion_picks
+      edit('嵌套群组与三个拉伸面') do
         outer = entities.add_group
-        slab = prism(outer.entities, [p(-1700, -970), p(1050, -970), p(1730, -260),
-                                     p(1460, 1020), p(-1700, 1020)], 350, :surface)
-        slab.transform!(Geom::Transformation.translation(Geom::Vector3d.new(inches(240), 0, 0)))
-        outer.transform!(rotation(-12))
-        top = slab.entities.grep(Sketchup::Face).find { |surface| surface.normal.z > 0.99 }
-        raise '未找到嵌套群组的顶面' unless top
+        left = sloped_block(outer.entities, -3120, -1620, 450, 1550)
+        middle = sloped_block(outer.entities, -850, 650, 1450, 450)
+        right = prism(outer.entities, rectangle(1750, -620, 2600, 620), 1530, :surface)
+        side = right.entities.grep(Sketchup::Face).find { |surface| surface.normal.x > 0.99 }
+        raise '未找到朝外的竖直侧面' unless side
 
-        tint(top, :input)
-        ops::ExtrudeSrf::FacePick.from_path([outer, slab, top])
+        outer.transform!(rotation(-8))
+        [left, middle, [right, side]].map do |block, surface|
+          tint(surface, :input)
+          ops::ExtrudeSrf::FacePick.from_path([outer, block, surface])
+        end
       end
+    end
+
+    def sloped_block(container, x_min, x_max, low_x_height, high_x_height)
+      block = tint(container.add_group, :surface)
+      base = rectangle(x_min, -650, x_max, 650)
+      top = base.zip([low_x_height, high_x_height, high_x_height, low_x_height]).map do |point, height|
+        Geom::Point3d.new(point.x, point.y, inches(height))
+      end
+      roof = nil
+      block.entities.build do |builder|
+        builder.add_face(base.reverse)
+        base.each_index do |index|
+          following = (index + 1) % base.size
+          builder.add_face([base[index], base[following], top[following], top[index]])
+        end
+        roof = builder.add_face(top)
+      end
+      raise '未能搭建带斜顶的实体' unless roof&.valid? && block.manifold?
+
+      roof.reverse! if roof.normal.z.negative?
+      [block, roof]
     end
 
     def demo_project

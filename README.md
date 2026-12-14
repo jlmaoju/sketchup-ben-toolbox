@@ -24,13 +24,17 @@ Ben 工具箱为 SketchUp 添加了 17 个建模、编辑、测量和实体布�
 
 ![在两条边之间做圆角](docs/media/fillet.gif)
 
-**Trim**　用面内的闭合边链作为切割边界，点环内挖孔。
+**Trim**　复用面内的三组闭合切割边，每次点选一个区域，依次挖出圆孔、矩形孔和五边形孔。
 
-![在面中修剪出孔](docs/media/trim.gif)
+![在同一张面上依次修剪出圆孔、矩形孔和五边形孔](docs/media/trim.gif)
 
-**ExtrudeSrf**　直接取群组里的顶面，沿法线拉伸，结果生成在当前编辑层级。
+**ExtrudeCrv**　沿当前坐标轴 Z 拉伸一条开放直边，生成一张平面。
 
-![拉伸群组内的面](docs/media/extrudesrf.gif)
+![把一条开放直边沿 Z 轴拉伸成面](docs/media/extrudecrv.gif)
+
+**ExtrudeSrf**　同时选取嵌套群组内的两个斜面和一个竖直侧面，让它们各沿自身法线拉伸。两个结果斜向上，一个水平伸出。
+
+![将两个斜面斜向拉伸、一个竖直侧面水平拉伸](docs/media/extrudesrf.gif)
 
 **Project**　沿当前坐标轴 Z 将曲线投到斜面，交线输出为新群组。
 

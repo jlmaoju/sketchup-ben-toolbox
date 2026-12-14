@@ -50,7 +50,7 @@ ENCODINGS = (
 SHOWCASE_GROUPS = (
     ("曲线与面", (("offset", "Offset"), ("fillet", "Fillet"), ("trim", "Trim"),
                ("divide", "Divide"), ("join", "Join"), ("project", "Project"))),
-    ("拉伸", (("hero", "ExtrudeCrv"), ("extrudesrf", "ExtrudeSrf"))),
+    ("拉伸", (("extrudecrv", "ExtrudeCrv"), ("extrudesrf", "ExtrudeSrf"))),
     ("对齐与包围盒", (("setpt", "SetPt"), ("boundingbox", "BoundingBox"))),
     ("测量", (("length", "Length"), ("area", "Area"))),
     ("布尔", (("union", "BooleanUnion"), ("hero", "BooleanDifference"),
@@ -122,13 +122,6 @@ def showcase_frames(directory, demos):
         if len(segment) < 2:
             problems.append(f"{name}：{command} 缺少输入或结果帧")
             continue
-        if command == "ExtrudeCrv":
-            # The last offset frame is the closed wall profile used by the extrusion.
-            outlines = [frame for frame in source if frame[1][0] == "Offset"]
-            if not outlines:
-                problems.append(f"{name}：ExtrudeCrv 缺少闭合轮廓帧")
-                continue
-            segment.insert(0, (outlines[-1][0], (command, "以闭合的墙轮廓为输入"), SHOWCASE_STEP_MAX_MS))
         for step, (path, (_, subtitle), duration) in enumerate(segment, start=1):
             duration = SHOWCASE_RESULT_MS if step == len(segment) else min(duration, SHOWCASE_STEP_MAX_MS)
             timeline.append((path, (f"{group} · {command}", subtitle, f"{index}/{total}"), duration))
