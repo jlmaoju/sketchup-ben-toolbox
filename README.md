@@ -38,9 +38,9 @@ Ben 工具箱为 SketchUp 添加了 17 个建模、编辑、测量和实体布�
 
 ![等分多段折线](docs/media/divide.gif)
 
-**SetPt**　只设置 Z 坐标，把三个群组的底部对齐到同一高度。
+**SetPt**　选中方体顶部的两个三角面，只设置 Z 坐标，将高低不平的顶面压平。最后一帧删掉了压平后留下的共面分隔线，SetPt 本身不会删除这条线。
 
-![对齐三个群组的底部](docs/media/setpt.gif)
+![将高低不平的方体顶面压平](docs/media/setpt.gif)
 
 **BoundingBox**　按世界坐标轴为旋转过的群组生成线框包围盒。
 

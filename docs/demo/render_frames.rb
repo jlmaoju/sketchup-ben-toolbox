@@ -552,28 +552,78 @@ module BenToolboxDemo
     end
 
     def demo_setpt
-      camera(target: [0, 0, 990], height: 4680)
-      [0, 1, 2, 3].each do |aligned|
-        caption = aligned.zero? ? '三个群组的底部位于不同高度' : '只设置 Z 坐标，让群组底部对齐到参考平面'
-        capture('SetPt', caption, aligned.zero? ? 700 : 320) do
-          groups = edit('放置三个群组') do
-            guide = rectangle(-2520, -900, 2510, 1100, 280)
-            path(entities, guide + [guide.first], :guide)
-            [[-2170, 1180, 530], [-530, 840, 710], [1110, 1450, 620]].map do |x, z, height|
-              prism(entities, rectangle(x, -560, x + 1030, 560, z), height, :input)
-            end
-          end
-          next if aligned.zero?
-
-          picked = groups.take(aligned)
-          target = inches(280)
-          result = ops::SetPt.run(@model, picked, axes: [2], target: [target], frame: :world)
-          unless result.data.fetch(:instances) == aligned && picked.all? { |group| (group.bounds.min.z - target).abs < 0.001 }
-            raise 'SetPt 未将所选群组的底部对齐到目标高度'
-          end
-
-          edit('已对齐群组着色') { picked.each { |group| tint(group, :result) } }
+      camera(target: [0, 0, 1600], height: 4900)
+      target_mm = 2200
+      capture('SetPt', '方体顶面的四个角点高低不同', STEP_HOLD_MS) { setpt_block(:surface) }
+      capture('SetPt', '选中组成顶面的两个三角面', STEP_HOLD_MS) { setpt_block(:input) }
+      capture('SetPt', "只设置 Z，输入 #{target_mm} mm，四个角点齐平", STEP_HOLD_MS) do
+        _block, roof = setpt_flatten(target_mm)
+        edit('平顶着色') { roof.each { |surface| tint(surface, :result) } }
+      end
+      capture('SetPt', '再删掉顶面上的共面分隔线，顶面成为一个完整平面', STEP_HOLD_MS) do
+        block, roof = setpt_flatten(target_mm)
+        target = inches(target_mm)
+        edit('删除共面分隔线') do
+          seams = roof.flat_map(&:edges).uniq.select { |edge| (edge.faces & roof).size == 2 }
+          block.entities.erase_entities(seams) unless seams.empty?
         end
+        faces = block.entities.grep(Sketchup::Face)
+        tops = faces.select { |surface| surface.vertices.all? { |vertex| (vertex.position.z - target).abs < 0.001 } }
+        unless tops.size == 1 && tops.first.vertices.size == 4 && faces.size == 6 && block.manifold?
+          raise '删除分隔线后顶面没有合成一个四边形平面'
+        end
+
+        edit('平顶着色') { tint(tops.first, :result) }
+      end
+    end
+
+    def setpt_flatten(target_mm)
+      block, picked = setpt_block(:input)
+      target = inches(target_mm)
+      result = begin
+        # The face inputs must belong to the current edit context.
+        @model.active_path = [block]
+        ops::SetPt.run(@model, picked, axes: [2], target: [target], frame: :world)
+      ensure
+        @model.active_path = nil
+      end
+
+      faces = block.entities.grep(Sketchup::Face)
+      roof = faces.select { |surface| surface.vertices.all? { |vertex| (vertex.position.z - target).abs < 0.001 } }
+      sides = faces.count { |surface| surface.normal.z.abs < 0.001 }
+      unless result.data.values_at(:vertices, :instances) == [4, 0] && roof.flat_map(&:vertices).uniq.size == 4 &&
+             sides == 4 && block.manifold?
+        raise 'SetPt 未生成四角齐平、四侧竖直的闭合方体'
+      end
+
+      [block, roof]
+    end
+
+    def setpt_block(roof_color)
+      edit('搭建不规则顶面的方体') do
+        block = entities.add_group
+        base = rectangle(-1100, -1100, 1100, 1100)
+        top = base.zip([3600, 2200, 3250, 2700]).map do |point, height|
+          Geom::Point3d.new(point.x, point.y, inches(height))
+        end
+        roof = []
+        block.entities.build do |builder|
+          builder.add_face(base.reverse)
+          base.each_index do |index|
+            following = (index + 1) % base.size
+            builder.add_face([base[index], base[following], top[following], top[index]])
+          end
+          roof << builder.add_face(top.values_at(0, 1, 3))
+          roof << builder.add_face(top.values_at(1, 2, 3))
+        end
+        unless roof.all? { |surface| surface&.valid? } && block.manifold?
+          raise 'SetPt 输入没有形成带三角顶面的闭合方体'
+        end
+
+        block.entities.grep(Sketchup::Face).each do |surface|
+          tint(surface, roof.include?(surface) ? roof_color : :surface)
+        end
+        [block, roof]
       end
     end
 
