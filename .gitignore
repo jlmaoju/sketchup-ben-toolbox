@@ -1,0 +1,16 @@
+# Other plugins in this folder have their own repositories or are not part of Ben 工具箱
+/ben_finish/
+/ben_grid/
+/ben_window/
+
+# Release packages are attached to GitHub Releases
+/dist/
+
+# Local files
+.env
+.env.*
+.DS_Store
+*.log
+*.tmp
+*.swp
+*~
