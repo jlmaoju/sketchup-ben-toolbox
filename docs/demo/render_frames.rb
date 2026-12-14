@@ -1,0 +1,609 @@
+# frozen_string_literal: true
+
+require 'fileutils'
+require 'json'
+require 'tempfile'
+
+module BenToolboxDemo
+  class Renderer
+    unless const_defined?(:WIDTH, false)
+      WIDTH = 1600
+      HEIGHT = 1000
+      DEMOS = %w[hero offset fillet trim extrudesrf project divide setpt boundingbox].freeze
+      COLORS = {
+        input: [50, 96, 139], surface: [193, 212, 229], guide: [136, 156, 173],
+        result: [221, 100, 40], cutter: [118, 100, 172]
+      }.freeze
+    end
+    STEP_HOLD_MS = 1200 unless const_defined?(:STEP_HOLD_MS, false)
+
+    def run(out, only)
+      @model = Sketchup.active_model
+      check_model(first_run: true)
+      check_plugin
+      names = only.nil? ? DEMOS : only
+      unless names.is_a?(Array) && !names.empty? && (names - DEMOS).empty?
+        raise ArgumentError, "请用演示目录名设置 $tbx_demo_only，可选 #{DEMOS.join(', ')}"
+      end
+
+      @out = File.expand_path(out)
+      FileUtils.mkdir_p(@out)
+      @report = load_report
+      @view = @model.active_view
+      @materials = {}
+      edit('设置专用演示模型', first_run: true) do
+        @model.set_attribute('tbx_demo', 'marker', true)
+        clear_geometry
+        @model.axes.set(p(0, 0), Geom::Vector3d.new(1, 0, 0),
+                        Geom::Vector3d.new(0, 1, 0), Geom::Vector3d.new(0, 0, 1))
+        setup_style
+      end
+
+      names = names.uniq
+      names.each { |name| @report['demos'][name] = entry('pending', [], 0.0) }
+      save_report
+      names.each { |name| render_demo(name) }
+      puts "Ben 工具箱演示报告：#{File.join(@out, 'result.json')}"
+      @report
+    end
+
+    private
+
+    def ops
+      BenRhinoCmds::Ops
+    end
+
+    def check_plugin
+      required = %i[Offset ExtrudeCrv ExtrudeSrf Boolean Fillet Trim TrimFace Project Divide SetPt BoundingBox]
+      unless defined?(BenRhinoCmds::Ops) && required.all? { |name| ops.const_defined?(name, false) && ops.const_get(name).respond_to?(:run) }
+        raise '请先加载 Ben 工具箱 0.7.0，再运行演示脚本'
+      end
+      unless ops::Offset.respond_to?(:plan) && ops::Offset.respond_to?(:add_curve) &&
+             ops::ExtrudeSrf::FacePick.respond_to?(:from_path)
+        raise '当前插件缺少演示需要的 Offset 或 ExtrudeSrf 接口'
+      end
+    end
+
+    def check_model(first_run: false)
+      unless @model && Sketchup.active_model == @model && @model.path.empty? && @model.active_path.nil?
+        raise '演示只允许在未保存且处于模型根层级的活动模型中运行'
+      end
+      return if @model.get_attribute('tbx_demo', 'marker') == true
+      return if first_run && !@model.modified?
+
+      raise '请先新建一个空白模型，或切回带 tbx_demo 标记的未保存演示模型'
+    end
+
+    # Each plugin runner starts and commits its own operation.
+    def edit(name, first_run: false)
+      check_model(first_run: first_run)
+      started = @model.start_operation("Ben 演示：#{name}", true)
+      raise "无法开启演示事务：#{name}" unless started
+
+      value = yield
+      raise "无法提交演示事务：#{name}" unless @model.commit_operation
+
+      value
+    rescue StandardError
+      @model.abort_operation if started
+      raise
+    end
+
+    def entities
+      @model.entities
+    end
+
+    def clear_geometry
+      @model.selection.clear
+      entities.clear! unless entities.to_a.empty?
+      raise '未能清空演示模型的根层级' unless entities.to_a.empty?
+    end
+
+    def setup_style
+      options = @model.rendering_options
+      white = Sketchup::Color.new(255, 255, 255)
+      desired = {
+        'BackgroundColor' => white, 'SkyColor' => white, 'GroundColor' => white,
+        'DisplaySketchAxes' => false, 'DrawGround' => false, 'DrawHorizon' => false,
+        'DrawEdges' => true, 'DrawBackEdges' => false, 'DisplayColorByLayer' => false,
+        'DrawSilhouettes' => false, 'DrawHidden' => false,
+        'ROPDrawHiddenGeometry' => false, 'ROPDrawHiddenObjects' => false,
+        'EdgeColorMode' => 1, 'DrawProfiles' => true, 'ProfileWidth' => 3
+      }
+      keys = options.keys
+      desired.each { |key, value| options[key] = value if keys.include?(key) }
+      @model.shadow_info['DisplayShadows'] = false
+    end
+
+    def load_report
+      path = File.join(@out, 'result.json')
+      if File.file?(path)
+        previous = JSON.parse(File.read(path))
+        if previous['version'] == 1 && previous['width'] == WIDTH && previous['height'] == HEIGHT &&
+           previous['demos'].is_a?(Hash)
+          return previous
+        end
+        raise "不兼容的演示报告，请改用新的输出目录：#{path}"
+      end
+
+      { 'version' => 1, 'width' => WIDTH, 'height' => HEIGHT, 'demos' => {} }
+    end
+
+    def save_report
+      Tempfile.create(['tbx-result-', '.tmp'], @out) do |file|
+        file.write(JSON.pretty_generate(@report) + "\n")
+        file.close
+        File.rename(file.path, File.join(@out, 'result.json'))
+      end
+    end
+
+    def entry(status, frames, seconds, error = nil)
+      { 'status' => status, 'frame_count' => frames.length, 'elapsed_seconds' => seconds.round(3),
+        'frames' => frames, 'error' => error }
+    end
+
+    def error_info(error)
+      { 'class' => error.class.name, 'message' => error.message, 'backtrace' => error.backtrace }
+    end
+
+    def clear_frame_files(folder)
+      raise "演示帧目录不能是符号链接：#{folder}" if File.symlink?(folder)
+
+      FileUtils.mkdir_p(folder)
+      Dir.each_child(folder) do |name|
+        next unless name.match?(/\A[0-9]{4,}\.png\z/)
+
+        path = File.join(folder, name)
+        File.unlink(path) if File.symlink?(path) || File.file?(path)
+      end
+    end
+
+    def render_demo(name)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @frames = []
+      @folder = File.join(@out, name)
+      error = nil
+      begin
+        check_model
+        clear_frame_files(@folder)
+        send("demo_#{name}")
+        raise '没有输出帧' if @frames.empty?
+      rescue StandardError => exception
+        error = error_info(exception)
+      ensure
+        begin
+          check_model
+          edit('清理场景') { clear_geometry }
+        rescue StandardError => exception
+          cleanup_error = error_info(exception)
+          error = error ? error.merge('cleanup' => cleanup_error) : cleanup_error
+        end
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      @report['demos'][name] = entry(error ? 'error' : 'ok', @frames, elapsed, error)
+      save_report
+      detail = error ? "（#{error['message']}）" : ''
+      puts "#{name}: #{@report['demos'][name]['status']}，#{@frames.size} 帧，#{elapsed.round(1)} 秒#{detail}"
+    end
+
+    def capture(command, subtitle, duration_ms = 80)
+      check_model
+      @has_strokes = false
+      edit('搭建帧') { clear_geometry }
+      yield
+      file = format('%04d.png', @frames.length + 1)
+      path = File.join(@folder, file)
+      @view.refresh
+      written = @view.write_image(filename: path, width: WIDTH, height: HEIGHT, antialias: true,
+                                  transparent: false, scale_factor: @has_strokes ? 2.0 : 1.0)
+      raise "无法写出 #{path}" unless written && File.size?(path)
+
+      @frames << { 'file' => file, 'command' => command, 'subtitle' => subtitle, 'duration_ms' => duration_ms }
+    end
+
+    # Fixture dimensions are in millimetres. SketchUp and Ops use inches.
+    def inches(mm)
+      mm.to_f / 25.4
+    end
+
+    def p(x, y, z = 0)
+      Geom::Point3d.new(inches(x), inches(y), inches(z))
+    end
+
+    def vec(x, y, z = 0)
+      ops::Context.vec(p(x, y, z))
+    end
+
+    def camera(target:, height:, plan: false)
+      focus = p(*target)
+      offset = plan ? p(0, 0, 12000) : p(5400, -9600, 6100)
+      eye = focus.offset(Geom::Vector3d.new(*offset.to_a))
+      up = plan ? Geom::Vector3d.new(0, 1, 0) : Geom::Vector3d.new(0, 0, 1)
+      camera = Sketchup::Camera.new(eye, focus, up, false)
+      camera.height = inches(height)
+      @view.camera = camera
+    end
+
+    def material(role)
+      @materials[role] ||= begin
+        name = "TBX Demo #{role}"
+        item = @model.materials[name] || @model.materials.add(name)
+        item.color = Sketchup::Color.new(*COLORS.fetch(role))
+        item
+      end
+    end
+
+    def tint(entity, role)
+      entity.material = material(role)
+      entity.back_material = material(role) if entity.is_a?(Sketchup::Face)
+      entity
+    end
+
+    def path(container, points, role = nil)
+      edges = container.add_curve(points)
+      raise '未能创建演示曲线' unless edges.size == points.size - 1 && edges.all?(&:valid?)
+
+      edges.each { |edge| tint(edge, role) } if role
+      edges
+    end
+
+    # Use the true edge endpoints for camera-facing strokes. Edge materials
+    # alone did not retain their color in the first SketchUp 2026 PNG export.
+    # A separate group keeps the strokes out of the plugin's geometry context.
+    def draw_strokes(edges, role, to_world: nil)
+      toward_camera = @view.camera.direction.reverse.normalize
+      # A 3.5 px stroke at the 800×500 view size, in the parallel camera's units.
+      half_width = @view.camera.height.to_f * 1.75 / 500
+      strokes = entities.add_group
+      to_strokes = strokes.transformation.inverse
+      polygons = []
+      strokes.entities.build do |builder|
+        edges.each do |edge|
+          a, b = edge.vertices.map(&:position)
+          a, b = [a, b].map { |point| point.transform(to_world) } if to_world
+          across = toward_camera.cross(a.vector_to(b))
+          next if across.length < 1e-8
+
+          across = across.normalize
+          along = across.cross(toward_camera).normalize
+          # Bring the stroke slightly forward so it stays visible on a face.
+          start = a.offset(toward_camera, half_width * 2).offset(along.reverse, half_width)
+          finish = b.offset(toward_camera, half_width * 2).offset(along, half_width)
+          left = across.reverse
+          corners = [start.offset(left, half_width), finish.offset(left, half_width),
+                     finish.offset(across, half_width), start.offset(across, half_width)]
+          polygons << builder.add_face(corners.map { |point| point.transform(to_strokes) })
+        end
+      end
+      polygons.each do |polygon|
+        raise '未能绘制演示描边' unless polygon&.valid?
+
+        tint(polygon, role)
+        polygon.edges.each { |border| border.hidden = true }
+      end
+      edges.each { |edge| edge.hidden = true }
+      @has_strokes = true
+    end
+
+    def rectangle(x1, y1, x2, y2, z = 0)
+      [p(x1, y1, z), p(x2, y1, z), p(x2, y2, z), p(x1, y2, z)]
+    end
+
+    def face(container, points)
+      surface = container.add_face(points)
+      raise '未能创建演示面' unless surface&.valid?
+
+      surface
+    end
+
+    def prism(container, footprint, height, role)
+      group = container.add_group
+      base = face(group.entities, footprint)
+      base.reverse! if base.normal.z.negative?
+      base.pushpull(inches(height))
+      raise '演示棱柱没有形成实体' unless group.manifold?
+
+      tint(group, role)
+    end
+
+    def demo_hero
+      camera(target: [-250, 100, 1200], height: 5750)
+      command = 'Ben 工具箱'
+      center = [p(-3300, -850), p(2550, -850), p(2550, 1500)]
+      capture(command, '从一条开放的墙中心线开始', 850) do
+        edit('墙中心线') { draw_strokes(path(entities, center), :input) }
+      end
+      [100, 140, 180].each do |distance|
+        time = distance == 180 ? 800 : 80
+        capture('Offset', '沿中心线向两侧偏移，用平封口连接两端', time) do
+          edit('墙轮廓') { wall_outline(center, distance, show_center: true) }
+        end
+      end
+      [250, 520, 820, 1150, 1520, 1900, 2270, 2560, 2800].each do |height|
+        time = height == 2800 ? 560 : 80
+        capture('ExtrudeCrv', '将闭合轮廓沿竖向拉伸，封口成墙体', time) do
+          extrude_wall(center, height)
+        end
+      end
+      capture('BooleanDifference', '用贯穿墙身的窗洞体作为切割体', 730) do
+        extrude_wall(center, 2800)
+        edit('窗洞切割体') { window_cutter }
+      end
+      capture('BooleanDifference', '从墙体减去切割体，得到窗洞') do
+        wall = extrude_wall(center, 2800)
+        volume = wall.volume
+        cutter = edit('窗洞切割体') { window_cutter }
+        result = ops::Boolean.run(@model, :subtract, [wall], cutters: [cutter], keep_cutters: false,
+                                  keep_originals: false)
+        groups = result.data.fetch(:groups)
+        unless groups.size == 1 && groups.first.manifold? && groups.first.volume < volume
+          raise '差集没有从墙体移除实体体积'
+        end
+      end
+    end
+
+    def wall_outline(center, distance, show_center: false)
+      input = path(entities, center)
+      outputs = ops::Offset.plan(ops::Context.new(@model), input, distance: inches(distance),
+                                 plane: :axes, two_sides: true, cap: :flat)
+      raise 'Offset 未得到一个闭合墙轮廓' unless outputs.size == 1 && outputs.first.closed
+
+      # Keep the guide separate from the offset caps where the endpoints touch.
+      entities.erase_entities(input)
+      edges = ops::Offset.add_curve(entities, outputs.first)
+      raise '未能写入闭合墙轮廓' unless edges.size == outputs.first.points.size - 1
+
+      if show_center
+        guide = entities.add_group
+        draw_strokes(path(guide.entities, center), :input, to_world: guide.transformation)
+        draw_strokes(edges, :result)
+      end
+      edges
+    end
+
+    def extrude_wall(center, height)
+      outline = edit('准备拉伸轮廓') do
+        edges = wall_outline(center, 180)
+        # Preserve the sharp wall corners when ExtrudeCrv builds side faces.
+        edges.first.explode_curve if edges.first.curve
+        edges
+      end
+      result = ops::ExtrudeCrv.run(@model, outline, distance: inches(height), direction: :axes, cap: true, grouped: true)
+      wall = result.data.fetch(:groups).fetch(0)
+      edit('墙体着色') do
+        entities.erase_entities(outline.select(&:valid?))
+        tint(wall, :result)
+      end
+      wall
+    end
+
+    def window_cutter
+      prism(entities, rectangle(-1650, -1690, 70, -60, 820), 1350, :cutter)
+    end
+
+    def demo_offset
+      camera(target: [0, 0, 0], height: 4150, plan: true)
+      center = [p(-2650, -850), p(-980, -850), p(40, 730), p(2350, 730)]
+      capture('Offset', '选择一条开放折线', 650) do
+        edit('偏移输入') { draw_strokes(path(entities, center), :input) }
+      end
+      [80, 155, 235, 320, 410, 505, 600].each do |distance|
+        capture('Offset', '向两侧偏移，外侧转角用圆弧过渡') do
+          input = edit('偏移输入') { path(entities, center) }
+          result = ops::Offset.run(@model, input, distance: inches(distance), two_sides: true,
+                                   cap: :none, plane: :axes, corner: :round)
+          raise 'Offset 未输出两条偏移线' unless result.data.fetch(:outputs).size == 2
+
+          edit('偏移着色') do
+            draw_strokes(input, :input)
+            draw_strokes(result.data.fetch(:edges), :result)
+          end
+        end
+      end
+    end
+
+    def demo_fillet
+      camera(target: [-100, -50, 0], height: 4800, plan: true)
+      corner = p(1050, -1530)
+      capture('Fillet', '选取相交的两条边', 650) do
+        edit('直角输入') { draw_strokes(path(entities, [p(-2400, -1530), corner, p(1050, 1600)]), :input) }
+      end
+      [170, 285, 410, 545, 690, 845, 1010, 1180].each do |radius|
+        capture('Fillet', '增大半径，在两条直边之间生成相切圆弧') do
+          first, second = edit('直角输入') do
+            [entities.add_line(p(-2400, -1530), corner), entities.add_line(corner, p(1050, 1600))]
+          end
+          result = ops::Fillet.run(@model, first, vec(1000, -1530), second, vec(1050, -1480),
+                                   radius: inches(radius), segments: 12)
+          arc = result.data.fetch(:arc)
+          raise 'Fillet 未生成圆弧' if arc.empty?
+
+          edit('圆角着色') do
+            draw_strokes(result.data.fetch(:edges) - arc, :input)
+            draw_strokes(arc, :result)
+          end
+        end
+      end
+    end
+
+    def demo_trim
+      camera(target: [0, 0, 0], height: 4500, plan: true)
+      outline = [p(-1270, -610), p(-650, -1020), p(1070, -1020), p(1350, -540),
+                 p(1350, 790), p(-1270, 790)]
+      capture('Trim', '从一张平面开始', STEP_HOLD_MS) do
+        edit('修剪输入') { tint(face(entities, rectangle(-2400, -1540, 2400, 1540)), :surface) }
+      end
+      [false, true].each do |cut|
+        phrase = cut ? '点击闭环内部，移除该区域并保留外侧的面' : '用面内的闭合边链作切割边界'
+        capture('Trim', phrase, STEP_HOLD_MS) do
+          input, cutters = edit('面与切割边') do
+            surface = tint(face(entities, rectangle(-2400, -1540, 2400, 1540)), :surface)
+            # The builder adds coplanar cutter edges without splitting the input face.
+            boundary = []
+            entities.build do |builder|
+              (outline + [outline.first]).each_cons(2) { |a, b| boundary << builder.add_edge(a, b) }
+            end
+            boundary.each { |edge| tint(edge, :result) }
+            [surface, boundary]
+          end
+          next unless cut
+
+          result = ops::Trim.run(@model, input, vec(0, 0), cutters)
+          kept = result.data.fetch(:faces)
+          unless kept.size == 1 && kept.first.loops.size == 2 && result.data.fetch(:removed_area).positive?
+            raise 'Trim 未在面内生成预期的孔'
+          end
+        end
+      end
+    end
+
+    def demo_extrudesrf
+      camera(target: [0, 0, 810], height: 4750)
+      capture('ExtrudeSrf', '从模型根层级取用群组内的顶面', 750) { nested_face }
+      [180, 355, 550, 765, 995, 1240, 1495, 1750].each do |distance|
+        capture('ExtrudeSrf', '沿所选顶面的法线拉伸，结果输出到当前层级') do
+          pick = nested_face
+          result = ops::ExtrudeSrf.run(@model, [pick], distance: inches(distance), direction: :normal,
+                                       cap: true, grouped: true, delete_input: false)
+          group = result.data.fetch(:groups).fetch(0)
+          raise '面拉伸未生成封闭体或输入已被删除' unless group.manifold? && pick.face.valid?
+
+          edit('面拉伸着色') do
+            tint(group, :result)
+            group.entities.grep(Sketchup::Face).each { |surface| tint(surface, :result) }
+          end
+        end
+      end
+    end
+
+    def nested_face
+      edit('嵌套群组与顶面') do
+        outer = entities.add_group
+        slab = prism(outer.entities, [p(-1700, -970), p(1050, -970), p(1730, -260),
+                                     p(1460, 1020), p(-1700, 1020)], 350, :surface)
+        slab.transform!(Geom::Transformation.translation(Geom::Vector3d.new(inches(240), 0, 0)))
+        outer.transform!(rotation(-12))
+        top = slab.entities.grep(Sketchup::Face).find { |surface| surface.normal.z > 0.99 }
+        raise '未找到嵌套群组的顶面' unless top
+
+        tint(top, :input)
+        ops::ExtrudeSrf::FacePick.from_path([outer, slab, top])
+      end
+    end
+
+    def demo_project
+      camera(target: [0, 0, 1000], height: 4700)
+      capture('Project', '源曲线位于倾斜的目标面上方', STEP_HOLD_MS) do
+        source, = projection_inputs
+        edit('源曲线着色') { draw_strokes(source, :input) }
+      end
+      capture('Project', '沿当前坐标轴 Z 投影到斜面，交线以新群组输出', STEP_HOLD_MS) do
+        source, surface = projection_inputs
+        result = ops::Project.run(@model, source, [surface], direction: :axes, output: :group,
+                                   delete_input: false)
+        group = result.data.fetch(:group)
+        edges = result.data.fetch(:edges)
+        raise 'Project 未在目标面上生成交线' unless group&.valid? && !edges.empty?
+
+        edit('投影着色') do
+          draw_strokes(source, :input)
+          draw_strokes(edges, :result, to_world: group.transformation)
+        end
+      end
+    end
+
+    def projection_inputs
+      edit('源曲线和斜面') do
+        surface = face(entities, [p(-2300, -1320), p(2300, -1320), p(2300, 1410, 1040), p(-2300, 1410, 1040)])
+        source = path(entities, [p(-1680, -650, 2200), p(-620, 660, 2200),
+                                 p(540, -420, 2200), p(1600, 700, 2200)])
+        [source, tint(surface, :surface)]
+      end
+    end
+
+    def demo_divide
+      camera(target: [0, 0, 0], height: 3850, plan: true)
+      points = [p(-2530, -710), p(-1280, 530), p(550, 530), p(2380, -620)]
+      capture('Divide', '选择一条由三段组成的开放折线', 650) do
+        edit('等分输入') { draw_strokes(path(entities, points), :input) }
+      end
+      [4, 6, 8, 12].each do |count|
+        capture('Divide', "沿折线长度均分为 #{count} 段，标出分点", 440) do
+          edges = edit('等分输入') { path(entities, points) }
+          result = ops::Divide.run(@model, edges, count: count, output: :points)
+          markers = result.data.fetch(:entities)
+          raise 'Divide 输出的参考点数量不正确' unless markers.size == count + 1 && markers.all?(&:valid?)
+
+          # Solid dots mark the actual construction-point positions in the PNG.
+          edit('标出参考点') do
+            draw_strokes(edges, :input)
+            dots = entities.add_group
+            normal = Geom::Vector3d.new(0, 0, 1)
+            markers.each do |marker|
+              # Above the blue camera-facing stroke in the plan view.
+              center = marker.position.offset(normal, @view.camera.height.to_f * 0.005)
+              ring = dots.entities.add_circle(center, normal, inches(64), 12)
+              tint(face(dots.entities, ring), :result)
+              ring.each { |edge| tint(edge, :result) }
+            end
+          end
+        end
+      end
+    end
+
+    def demo_setpt
+      camera(target: [0, 0, 990], height: 4680)
+      [0, 1, 2, 3].each do |aligned|
+        caption = aligned.zero? ? '三个群组的底部位于不同高度' : '只设置 Z 坐标，让群组底部对齐到参考平面'
+        capture('SetPt', caption, aligned.zero? ? 700 : 320) do
+          groups = edit('放置三个群组') do
+            guide = rectangle(-2520, -900, 2510, 1100, 280)
+            path(entities, guide + [guide.first], :guide)
+            [[-2170, 1180, 530], [-530, 840, 710], [1110, 1450, 620]].map do |x, z, height|
+              prism(entities, rectangle(x, -560, x + 1030, 560, z), height, :input)
+            end
+          end
+          next if aligned.zero?
+
+          picked = groups.take(aligned)
+          target = inches(280)
+          result = ops::SetPt.run(@model, picked, axes: [2], target: [target], frame: :world)
+          unless result.data.fetch(:instances) == aligned && picked.all? { |group| (group.bounds.min.z - target).abs < 0.001 }
+            raise 'SetPt 未将所选群组的底部对齐到目标高度'
+          end
+
+          edit('已对齐群组着色') { picked.each { |group| tint(group, :result) } }
+        end
+      end
+    end
+
+    def demo_boundingbox
+      camera(target: [0, 0, 580], height: 4150)
+      capture('BoundingBox', '选择旋转过的不规则群组', STEP_HOLD_MS) { bbox_input }
+      capture('BoundingBox', '按世界坐标轴生成线框包围盒', STEP_HOLD_MS) do
+        input = bbox_input
+        result = ops::BoundingBox.run(@model, [input], frame: :world, output: :wire, individual: false)
+        box = result.data.fetch(:groups).fetch(0)
+        wire = box.entities.grep(Sketchup::Edge)
+        raise 'BoundingBox 未生成三维线框' unless wire.size == 12
+
+        edit('包围盒着色') { draw_strokes(wire, :result, to_world: box.transformation) }
+      end
+    end
+
+    def bbox_input
+      edit('旋转群组') do
+        solid = prism(entities, [p(-1900, -720), p(1700, -720), p(1700, -10), p(400, -10),
+                                 p(400, 780), p(-1900, 780)], 1140, :input)
+        solid.transform!(rotation(28))
+        solid
+      end
+    end
+
+    def rotation(degrees)
+      Geom::Transformation.rotation(p(0, 0), Geom::Vector3d.new(0, 0, 1), degrees * Math::PI / 180)
+    end
+  end
+end
+
+BenToolboxDemo::Renderer.new.run($tbx_demo_out || '/tmp/tbx_demo_frames', $tbx_demo_only)

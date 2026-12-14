@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""合成带字幕的循环 GIF。用 /usr/bin/python3 -E docs/demo/make_gifs.py 运行。"""
+
+import argparse
+import io
+import json
+from pathlib import Path
+import re
+import sys
+from tempfile import NamedTemporaryFile
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ModuleNotFoundError as exc:
+    if exc.name != "PIL":
+        raise
+    raise SystemExit(
+        "找不到 Pillow。若已装在 macOS 的用户 site-packages，请用 "
+        "/usr/bin/python3 -E docs/demo/make_gifs.py 运行（-I 会忽略用户目录）。"
+    ) from exc
+
+
+FRAME_LIMIT = 2_000_000
+TOTAL_LIMIT = 15_000_000
+END_HOLD_MS = 1500
+STEP_HOLD_MS = 1200
+BAR_COLOR = (24, 37, 53)
+RULE_COLOR = (217, 226, 234)
+COMMAND_COLOR = (255, 173, 117)
+SUBTITLE_COLOR = (244, 247, 251)
+GLYPH_STEPS = 6
+STROKE_COLORS = ((50, 96, 139), (221, 100, 40))  # Match the renderer's input and result materials.
+NAME = re.compile(r"[a-z][a-z0-9_]*")
+FONT_DIR = Path("/System/Library/Fonts")
+CAPTION_FONTS = (
+    "PingFang.ttc",
+    "Hiragino Sans GB.ttc",
+    "STHeiti Medium.ttc",
+    "STHeiti Light.ttc",
+)
+# Try full motion at 800 px first, then reduce palette, sampling and width.
+ENCODINGS = (
+    (800, 128, 1), (800, 64, 1), (800, 48, 2),
+    (720, 48, 2), (640, 32, 3), (560, 32, 4),
+)
+
+
+def find_font():
+    for name in CAPTION_FONTS:
+        for directory in (FONT_DIR, FONT_DIR / "Supplemental"):
+            path = directory / name
+            if path.is_file():
+                try:
+                    ImageFont.truetype(str(path), 24)
+                    return path
+                except OSError:
+                    continue
+    raise OSError("未找到能加载的 macOS 中文字体（PingFang、Hiragino Sans GB、STHeiti）。")
+
+
+def list_frames(directory, entry):
+    frames = entry["frames"]
+    if not frames or len(frames) != entry["frame_count"]:
+        raise ValueError("报告中的帧数不匹配")
+    minimum = STEP_HOLD_MS if len(frames) <= 3 else 0
+    result = []
+    for index, frame in enumerate(frames, start=1):
+        filename = f"{index:04d}.png"
+        duration = frame["duration_ms"]
+        labels = (frame["command"], frame["subtitle"])
+        if frame["file"] != filename or not all(isinstance(label, str) and label.strip() for label in labels):
+            raise ValueError(f"第 {index} 帧的编号或字幕无效")
+        if not isinstance(duration, int) or not 10 <= duration <= 60_000 or duration % 10:
+            raise ValueError(f"第 {index} 帧的时长须为 10 毫秒的整数倍")
+        result.append((directory / filename, labels, max(duration, minimum)))
+    path, labels, duration = result[-1]
+    result[-1] = (path, labels, max(duration, END_HOLD_MS))
+    return result
+
+
+def sample_frames(frames, stride):
+    selected = []
+    for index, (path, labels, duration) in enumerate(frames):
+        # Keep the first frame of each caption, all held steps, and the final result.
+        if index % stride == 0 or duration > 100 or labels != selected[-1][1]:
+            selected.append((path, labels, duration))
+        else:
+            prev_path, prev_labels, prev_duration = selected[-1]
+            selected[-1] = (prev_path, prev_labels, prev_duration + duration)
+    return selected
+
+
+def read_view(path, width, native_size):
+    with Image.open(path) as source:
+        if source.format != "PNG" or source.size != native_size:
+            raise ValueError(f"PNG 尺寸与报告不符（应为 {native_size[0]}×{native_size[1]}）: {path}")
+        height = round(source.height * width / source.width)
+        return source.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+
+
+def global_palette(frames, colors):
+    # Reserve the bar, separator, and both text ramps at the start of the palette.
+    reserved = [BAR_COLOR, RULE_COLOR]
+    for color in (COMMAND_COLOR, SUBTITLE_COLOR):
+        for level in range(1, GLYPH_STEPS + 1):
+            reserved.append(tuple(round(bg + (ink - bg) * level / GLYPH_STEPS)
+                                  for bg, ink in zip(BAR_COLOR, color)))
+    # Thumbnail sampling can miss the darkest pixels in narrow strokes.
+    reserved.extend(STROKE_COLORS)
+    columns = 6
+    thumb_width, thumb_height = 120, 86
+    rows = (len(frames) + columns - 1) // columns
+    sheet = Image.new("RGB", (columns * thumb_width, rows * thumb_height), "white")
+    for index, frame in enumerate(frames):
+        thumbnail = frame.resize((thumb_width, thumb_height), Image.Resampling.BOX)
+        sheet.paste(thumbnail, (index % columns * thumb_width, index // columns * thumb_height))
+    view_colors = colors - len(reserved)
+    sampled = sheet.quantize(colors=view_colors, method=Image.Quantize.MEDIANCUT)
+    entries = [value for color in reserved for value in color] + sampled.getpalette()[:3 * view_colors]
+    palette = Image.new("P", (1, 1))
+    palette.putpalette(entries)
+    return palette
+
+
+def caption_frame(view, labels, fonts):
+    width, height = view.size
+    scale = width / 800
+    bar_height = round(76 * scale)
+    margin = round(26 * scale)
+    palette = view.getpalette()
+    bar = Image.new("P", (width, bar_height), 0)
+    bar.putpalette(palette)
+    ImageDraw.Draw(bar).rectangle((0, 0, width - 1, max(1, round(scale))), fill=1)
+
+    # Write palette indices directly from the glyph's antialias mask.
+    for index, (label, font, y) in enumerate(zip(labels, fonts, (21, 51))):
+        mask = Image.new("L", bar.size)
+        draw = ImageDraw.Draw(mask)
+        if draw.textlength(label, font=font) > width - 2 * margin:
+            raise ValueError(f"字幕超出字幕条宽度: {label}")
+        draw.text((margin, round(y * scale)), label, font=font, fill=255, anchor="lm")
+        ramp = 1 + index * GLYPH_STEPS
+        levels = [round(alpha * GLYPH_STEPS / 255) for alpha in range(256)]
+        pixels = mask.point([ramp + level if level else 0 for level in levels])
+        ink = Image.frombytes("P", bar.size, pixels.tobytes())
+        ink.putpalette(palette)
+        bar.paste(ink, (0, 0), mask.point([255 if level else 0 for level in levels]))
+
+    frame = Image.new("P", (width, height + bar_height))
+    frame.putpalette(palette)
+    frame.paste(view, (0, 0))
+    frame.paste(bar, (0, height))
+    return frame
+
+
+def encode(frames, native_size, font_path, width, colors, stride):
+    sampled = sample_frames(frames, stride)
+    fonts = tuple(ImageFont.truetype(str(font_path), round(size * width / 800)) for size in (21, 24))
+    images = [read_view(path, width, native_size) for path, _, _ in sampled]
+    palette = global_palette(images, colors)
+    indexed, durations = [], []
+    previous = None
+    for image, (_, labels, duration) in zip(images, sampled):
+        view = image.quantize(palette=palette, dither=Image.Dither.NONE)
+        frame = caption_frame(view, labels, fonts)
+        pixels = frame.tobytes()
+        if pixels == previous:
+            durations[-1] += duration
+        else:
+            indexed.append(frame)
+            durations.append(duration)
+            previous = pixels
+
+    output = io.BytesIO()
+    indexed[0].save(output, format="GIF", save_all=True, append_images=indexed[1:],
+                    optimize=False, loop=0, duration=durations, disposal=1)
+    return output.getvalue(), len(indexed)
+
+
+def make_one(frames, native_size, font_path, budget):
+    for width, colors, stride in ENCODINGS:
+        data, count = encode(frames, native_size, font_path, width, colors, stride)
+        if len(data) <= budget:
+            return data, width, count
+    raise ValueError(f"GIF 超过可用的 {budget:,} 字节")
+
+
+def write_gif(destination, data):
+    # Replace a prior GIF only after a complete encoding meets the budget.
+    with NamedTemporaryFile(dir=destination.parent, prefix=".tbx-", suffix=".tmp", delete=False) as output:
+        temp = Path(output.name)
+    try:
+        temp.write_bytes(data)
+        temp.replace(destination)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--frames", type=Path, default=Path("/tmp/tbx_demo_frames"), help="result.json 和帧所在目录")
+    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "media", help="GIF 输出目录")
+    parser.add_argument("--only", nargs="+", help="只合成指定的演示目录名")
+    args = parser.parse_args()
+
+    try:
+        report = json.loads((args.frames / "result.json").read_text(encoding="utf-8"))
+        demos = report["demos"]
+        size = (report["width"], report["height"])
+        if report["version"] != 1 or not isinstance(demos, dict) or not demos or not all(
+            isinstance(value, int) and value > 0 for value in size
+        ):
+            raise ValueError("不支持的报告格式或帧尺寸")
+        names = list(dict.fromkeys(args.only or demos))
+        if any(not NAME.fullmatch(name) or name not in demos for name in names):
+            raise ValueError("演示目录名无效，或未出现在报告中")
+        font_path = find_font()
+        args.output.mkdir(exist_ok=True, parents=True)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.exit(1, f"无法读取演示输入：{exc}\n")
+
+    print(f"字幕字体：{font_path}")
+    failed = False
+    ready = []
+    for name in names:
+        entry = demos[name]
+        if entry["status"] == "ok":
+            ready.append(name)
+        else:
+            error = entry.get("error") or {}
+            print(f"{name}：跳过 {entry['status']}，{error.get('message', '未完成出帧')}", file=sys.stderr)
+            failed = True
+
+    existing = {file.stem: file.stat().st_size for file in args.output.glob("*.gif")}
+    for index, name in enumerate(ready):
+        remaining = len(ready) - index
+        # Prior GIFs still occupy space if an attempted replacement fails.
+        free = TOTAL_LIMIT - sum(existing.values())
+        budget = min(FRAME_LIMIT, existing.get(name, 0) + free // remaining)
+        try:
+            if budget <= 0:
+                raise ValueError("输出目录中已有 GIF 占满总量预算")
+            frames = list_frames(args.frames / name, demos[name])
+            data, width, count = make_one(frames, size, font_path, budget)
+            write_gif(args.output / f"{name}.gif", data)
+            existing[name] = len(data)
+            print(f"{name}.gif  {width} px，{count} 帧，{len(data):,} 字节")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"{name}：{exc}", file=sys.stderr)
+            failed = True
+
+    print(f"输出目录 GIF 共 {sum(existing.values()):,} 字节")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

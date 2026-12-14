@@ -1,8 +1,58 @@
 # Ben 工具箱 0.7.0
 
+Ben 工具箱是一个提供 Rhino 式命令的 SketchUp 扩展，适合熟悉 Rhino 操作习惯、也在 SketchUp 里建模的设计师。可以从中心线偏移并拉伸成墙，也可以直接选取群组内的面拉伸，或用闭合边界修剪面。
+
+Ben Toolbox brings Rhino-style modeling, editing, and measurement commands to SketchUp.
+
 Ben 工具箱为 SketchUp 添加了 17 个建模、编辑、测量和实体布尔命令，可从扩展菜单、工具栏或自设快捷键启动。
 
 适用于 macOS 和 Windows 上的 SketchUp 桌面版。已在 macOS 的 SketchUp 2026 中验证，Windows 尚未实机验证。工具栏图标在 Mac 上使用 PDF，在 Windows 上使用 SVG。实体布尔运算需要 SketchUp Pro。
+
+## 演示
+
+**从中心线到开窗墙体**　用 Offset 双侧偏移并平封口，用 ExtrudeCrv 拉伸成墙体，再用 BooleanDifference 切出窗洞。
+
+![从开放中心线生成带窗洞的墙体](docs/media/hero.gif)
+
+**Offset**　向折线两侧偏移，外侧转角以圆弧过渡。
+
+![折线双侧偏移](docs/media/offset.gif)
+
+**Fillet**　在相交的两条边之间生成相切圆弧，观察半径改变后的圆角。
+
+![在两条边之间做圆角](docs/media/fillet.gif)
+
+**Trim**　用面内的闭合边链作为切割边界，点环内挖孔。
+
+![在面中修剪出孔](docs/media/trim.gif)
+
+**ExtrudeSrf**　直接取群组里的顶面，沿法线拉伸，结果生成在当前编辑层级。
+
+![拉伸群组内的面](docs/media/extrudesrf.gif)
+
+**Project**　沿当前坐标轴 Z 将曲线投到斜面，交线输出为新群组。
+
+![向斜面投影曲线](docs/media/project.gif)
+
+**Divide**　按长度均分一条多段折线，并标出分点。
+
+![等分多段折线](docs/media/divide.gif)
+
+**SetPt**　只设置 Z 坐标，把三个群组的底部对齐到同一高度。
+
+![对齐三个群组的底部](docs/media/setpt.gif)
+
+**BoundingBox**　按世界坐标轴为旋转过的群组生成线框包围盒。
+
+![生成世界坐标轴对齐的线框包围盒](docs/media/boundingbox.gif)
+
+动图由 [出帧脚本](docs/demo/render_frames.rb) 在 SketchUp 中逐帧导出插件生成的几何，再由 [合成脚本](docs/demo/make_gifs.py) 加字幕并合成 GIF。
+
+出帧后，在仓库根目录运行以下命令。macOS 的 Python 会从用户目录读取已安装的 Pillow。
+
+```sh
+/usr/bin/python3 -E docs/demo/make_gifs.py --frames /tmp/tbx_demo_frames
+```
 
 ## 安装
 
