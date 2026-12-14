@@ -9,12 +9,16 @@ module BenToolboxDemo
     unless const_defined?(:WIDTH, false)
       WIDTH = 1600
       HEIGHT = 1000
-      DEMOS = %w[hero offset fillet trim extrudesrf project divide setpt boundingbox].freeze
-      COLORS = {
-        input: [50, 96, 139], surface: [193, 212, 229], guide: [136, 156, 173],
-        result: [221, 100, 40], cutter: [118, 100, 172]
-      }.freeze
     end
+    # Refresh these when the updated script is loaded in the same Ruby console.
+    remove_const(:DEMOS) if const_defined?(:DEMOS, false)
+    DEMOS = %w[hero offset fillet trim extrudesrf project divide setpt boundingbox
+               join length area union intersection cutters].freeze
+    remove_const(:COLORS) if const_defined?(:COLORS, false)
+    COLORS = {
+      input: [50, 96, 139], surface: [193, 212, 229], guide: [136, 156, 173],
+      result: [221, 100, 40], cutter: [118, 100, 172], selected: [0, 156, 137]
+    }.freeze
     STEP_HOLD_MS = 1200 unless const_defined?(:STEP_HOLD_MS, false)
 
     def run(out, only)
@@ -54,13 +58,16 @@ module BenToolboxDemo
     end
 
     def check_plugin
-      required = %i[Offset ExtrudeCrv ExtrudeSrf Boolean Fillet Trim TrimFace Project Divide SetPt BoundingBox]
+      required = %i[Offset ExtrudeCrv ExtrudeSrf Boolean Fillet Trim TrimFace Project Divide SetPt BoundingBox Join Length Area]
       unless defined?(BenRhinoCmds::Ops) && required.all? { |name| ops.const_defined?(name, false) && ops.const_get(name).respond_to?(:run) }
         raise '请先加载 Ben 工具箱 0.7.0，再运行演示脚本'
       end
       unless ops::Offset.respond_to?(:plan) && ops::Offset.respond_to?(:add_curve) &&
              ops::ExtrudeSrf::FacePick.respond_to?(:from_path)
         raise '当前插件缺少演示需要的 Offset 或 ExtrudeSrf 接口'
+      end
+      unless ops::Boolean.respond_to?(:toggle_cutters) && ops::Boolean.respond_to?(:select_cutters)
+        raise '当前插件缺少切割体管理接口'
       end
     end
 
@@ -190,7 +197,8 @@ module BenToolboxDemo
       check_model
       @has_strokes = false
       edit('搭建帧') { clear_geometry }
-      yield
+      step_subtitle = yield
+      subtitle ||= step_subtitle
       file = format('%04d.png', @frames.length + 1)
       path = File.join(@folder, file)
       @view.refresh
@@ -250,7 +258,7 @@ module BenToolboxDemo
     # Use the true edge endpoints for camera-facing strokes. Edge materials
     # alone did not retain their color in the first SketchUp 2026 PNG export.
     # A separate group keeps the strokes out of the plugin's geometry context.
-    def draw_strokes(edges, role, to_world: nil)
+    def draw_strokes(edges, role, to_world: nil, hide_edges: true)
       toward_camera = @view.camera.direction.reverse.normalize
       # A 3.5 px stroke at the 800×500 view size, in the parallel camera's units.
       half_width = @view.camera.height.to_f * 1.75 / 500
@@ -281,7 +289,7 @@ module BenToolboxDemo
         tint(polygon, role)
         polygon.edges.each { |border| border.hidden = true }
       end
-      edges.each { |edge| edge.hidden = true }
+      edges.each { |edge| edge.hidden = true } if hide_edges
       @has_strokes = true
     end
 
@@ -648,6 +656,195 @@ module BenToolboxDemo
         solid.transform!(rotation(28))
         solid
       end
+    end
+
+    def demo_join
+      camera(target: [0, 100, 0], height: 3550, plan: true)
+      tolerance = 180
+      capture('Join', '两段曲线和一条直边，端点之间留有两处间隙', STEP_HOLD_MS) do
+        edit('焊接输入') { draw_strokes(join_input, :input) }
+      end
+      capture('Join', "选中三段几何，设定 #{tolerance} mm 端点闭合容差", STEP_HOLD_MS) do
+        edit('选中焊接输入') do
+          edges = join_input
+          draw_strokes(edges, :input, hide_edges: false)
+          @model.selection.add(edges)
+        end
+      end
+      capture('Join', nil, STEP_HOLD_MS) do
+        edges = edit('焊接输入') { join_input }
+        result = ops::Join.run(@model, edges, tolerance: inches(tolerance), merge_collinear: false)
+        curves = result.data.fetch(:curves)
+        gaps = result.data.fetch(:gaps)
+        unless curves.size == 1 && curves.first.edges.size == edges.size && gaps == 2
+          raise 'Join 未闭合两处间隙并焊成一条连续曲线'
+        end
+
+        edit('连续曲线着色') { draw_strokes(curves.first.edges, :result) }
+        "闭合 #{gaps} 处间隙，橙色线是一条焊接后的连续曲线"
+      end
+    end
+
+    def join_input
+      first = path(entities, [p(-2450, -650), p(-1830, 240), p(-1100, 240)])
+      middle = entities.add_line(p(-930, 240), p(450, 960))
+      last = path(entities, [p(610, 960), p(1450, 230), p(2430, -560)])
+      first + [middle] + last
+    end
+
+    def demo_length
+      camera(target: [0, -100, 0], height: 3450, plan: true)
+      capture('Length', '输入是一条折线和一条独立直边', STEP_HOLD_MS) do
+        edit('测长输入') { draw_strokes(length_input, :input) }
+      end
+      capture('Length', '选中折线和直边，测量这组边的总长度', STEP_HOLD_MS) do
+        edit('选中测长输入') do
+          edges = length_input
+          draw_strokes(edges, :input, hide_edges: false)
+          @model.selection.add(edges)
+        end
+      end
+      capture('Length', nil, STEP_HOLD_MS) do
+        edges = edit('选中测长输入') do
+          input = length_input
+          @model.selection.add(input)
+          input
+        end
+        data = ops::Length.run(@model, @model.selection.to_a).data
+        raise 'Length 未测量全部输入边' unless data.fetch(:edges) == edges.size
+
+        edit('已测量的边着色') do
+          @model.selection.clear
+          draw_strokes(edges, :result)
+        end
+        format('橙色边的总长度为 %.1f mm', data.fetch(:length) * 25.4)
+      end
+    end
+
+    def length_input
+      curve = path(entities, [p(-2300, -640), p(-1430, 640), p(170, 640)])
+      curve + [entities.add_line(p(580, -340), p(2280, -920))]
+    end
+
+    def demo_area
+      camera(target: [0, 0, 0], height: 4050, plan: true)
+      capture('Area', '输入是两个独立的平面', STEP_HOLD_MS) do
+        edit('测面积输入') { area_input(:surface) }
+      end
+      capture('Area', '选中两个面，测量它们的总面积', STEP_HOLD_MS) do
+        edit('选中测面积输入') { @model.selection.add(area_input(:input)) }
+      end
+      capture('Area', nil, STEP_HOLD_MS) do
+        surfaces = edit('选中测面积输入') do
+          input = area_input(:input)
+          @model.selection.add(input)
+          input
+        end
+        data = ops::Area.run(@model, @model.selection.to_a).data
+        raise 'Area 未测量全部输入面' unless data.fetch(:faces) == surfaces.size
+
+        edit('已测量的面着色') do
+          @model.selection.clear
+          surfaces.each { |surface| tint(surface, :result) }
+        end
+        format('橙色面的总面积为 %.2f 平方米', data.fetch(:area) * 0.0254**2)
+      end
+    end
+
+    def area_input(role)
+      points = [rectangle(-2200, -1100, -450, 900),
+                [p(150, -880), p(2180, -880), p(1860, 650), p(650, 1180)]]
+      points.map { |outline| tint(face(entities, outline), role) }
+    end
+
+    def demo_union
+      demo_boolean_combine(:union, '橙色实体合并了两个群组占据的体积')
+    end
+
+    def demo_intersection
+      demo_boolean_combine(:intersect, '橙色实体是两个群组共同占据的部分')
+    end
+
+    def demo_boolean_combine(operation, subtitle)
+      camera(target: [0, 0, 950], height: 4400)
+      command = ops::Boolean::NAMES.fetch(operation)
+      capture(command, '两个蓝色实体群组在空间中相交', STEP_HOLD_MS) do
+        edit('布尔输入') { boolean_inputs }
+      end
+      capture(command, '选中参与运算的两个实体群组', STEP_HOLD_MS) do
+        edit('选中布尔输入') { @model.selection.add(boolean_inputs) }
+      end
+      capture(command, subtitle, STEP_HOLD_MS) do
+        inputs = edit('布尔输入') { boolean_inputs }
+        volumes = inputs.map(&:volume)
+        groups = ops::Boolean.run(@model, operation, inputs, keep_originals: false).data.fetch(:groups)
+        solid = groups.first
+        raise '布尔运算未生成单个闭合实体' unless groups.size == 1 && solid.manifold?
+
+        volume = solid.volume
+        expected = operation == :union ? volumes.max < volume && volume < volumes.sum : 0 < volume && volume < volumes.min
+        raise '布尔结果的体积与输入不符' unless expected
+
+        edit('布尔结果着色') do
+          tint(solid, :result)
+          solid.entities.grep(Sketchup::Face).each { |surface| tint(surface, :result) }
+        end
+      end
+    end
+
+    def boolean_inputs
+      [prism(entities, rectangle(-2180, -1120, 720, 730), 1450, :input),
+       prism(entities, rectangle(-510, -680, 2180, 1230, 420), 1700, :surface)]
+    end
+
+    def demo_cutters
+      camera(target: [-200, -580, 1330], height: 4250)
+      toggle = '显示/隐藏切割体'
+      capture(toggle, '差集保留了切割体副本，默认隐藏「Ben-布尔切割体」标签', STEP_HOLD_MS) do
+        retained_window_cutter
+      end
+      capture(toggle, '显示「Ben-布尔切割体」标签，紫色副本出现在窗洞处', STEP_HOLD_MS) do
+        retained_window_cutter(toggles: 1)
+      end
+      capture(toggle, '再次切换标签，隐藏切割体副本并露出窗洞', STEP_HOLD_MS) do
+        retained_window_cutter(toggles: 2)
+      end
+
+      select = '选择切割体'
+      capture(select, '显示标签，紫色切割体副本尚未选中', STEP_HOLD_MS) do
+        retained_window_cutter(toggles: 1)
+      end
+      capture(select, '高亮显示当前编辑层级中实际选中的切割体副本', STEP_HOLD_MS) do
+        copy = retained_window_cutter(toggles: 1)
+        picked = ops::Boolean.select_cutters(@model).data.fetch(:cutters)
+        unless picked == [copy] && @model.selection.to_a == picked
+          raise '选择切割体未选中差集保留的副本'
+        end
+
+        edit('高亮所选切割体') { tint(picked.first, :selected) }
+      end
+    end
+
+    def retained_window_cutter(toggles: 0)
+      wall, cutter = edit('墙与窗洞切割体') do
+        [prism(entities, rectangle(-2850, -1030, 2450, -660), 2800, :result), window_cutter]
+      end
+      volume = wall.volume
+      data = ops::Boolean.run(@model, :subtract, [wall], cutters: [cutter], keep_cutters: true,
+                              hide_retained: true).data
+      groups, copies = data.values_at(:groups, :cutters)
+      copy = copies.first
+      tag = @model.layers[ops::Boolean::CUTTER_TAG]
+      unless groups.size == 1 && groups.first.volume < volume && copies.size == 1 && copy.valid? &&
+             tag && copy.layer == tag && !tag.visible?
+        raise '差集未生成窗洞及其隐藏的切割体副本'
+      end
+
+      toggles.times do |index|
+        ops::Boolean.toggle_cutters(@model)
+        raise '切割体标签未切换到预期状态' unless tag.visible? == index.even?
+      end
+      copy
     end
 
     def rotation(degrees)

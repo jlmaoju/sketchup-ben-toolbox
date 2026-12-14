@@ -22,6 +22,10 @@ except ModuleNotFoundError as exc:
 
 FRAME_LIMIT = 2_000_000
 TOTAL_LIMIT = 15_000_000
+SHOWCASE_LIMIT = 3_000_000
+SHOWCASE_MAX_MS = 60_000
+SHOWCASE_RESULT_MS = 1200
+SHOWCASE_STEP_MAX_MS = 750
 END_HOLD_MS = 1500
 STEP_HOLD_MS = 1200
 BAR_COLOR = (24, 37, 53)
@@ -42,6 +46,16 @@ CAPTION_FONTS = (
 ENCODINGS = (
     (800, 128, 1), (800, 64, 1), (800, 48, 2),
     (720, 48, 2), (640, 32, 3), (560, 32, 4),
+)
+SHOWCASE_GROUPS = (
+    ("曲线与面", (("offset", "Offset"), ("fillet", "Fillet"), ("trim", "Trim"),
+               ("divide", "Divide"), ("join", "Join"), ("project", "Project"))),
+    ("拉伸", (("hero", "ExtrudeCrv"), ("extrudesrf", "ExtrudeSrf"))),
+    ("对齐与包围盒", (("setpt", "SetPt"), ("boundingbox", "BoundingBox"))),
+    ("测量", (("length", "Length"), ("area", "Area"))),
+    ("布尔", (("union", "BooleanUnion"), ("hero", "BooleanDifference"),
+             ("intersection", "BooleanIntersection"), ("cutters", "显示/隐藏切割体"),
+             ("cutters", "选择切割体"))),
 )
 
 
@@ -76,6 +90,52 @@ def list_frames(directory, entry):
     path, labels, duration = result[-1]
     result[-1] = (path, labels, max(duration, END_HOLD_MS))
     return result
+
+
+def showcase_frames(directory, demos):
+    sections = [(group, name, command) for group, items in SHOWCASE_GROUPS for name, command in items]
+    sources = {}
+    problems = []
+    for name in dict.fromkeys(name for _, name, _ in sections):
+        try:
+            entry = demos.get(name)
+            if entry is None:
+                raise ValueError("报告中没有出帧记录")
+            if entry["status"] != "ok":
+                message = (entry.get("error") or {}).get("message", "未完成出帧")
+                raise ValueError(f"{entry['status']}，{message}")
+            frames = list_frames(directory / name, entry)
+            missing = [path.name for path, _, _ in frames if not path.is_file()]
+            if missing:
+                raise ValueError("缺少 " + ", ".join(missing))
+            sources[name] = frames
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            problems.append(f"{name}：{exc}")
+
+    total = len(sections)
+    timeline = [(None, ("Ben 工具箱", f"{total} 个 Rhino 式命令 for SketchUp"), END_HOLD_MS)]
+    for index, (group, name, command) in enumerate(sections, start=1):
+        if name not in sources:
+            continue
+        source = sources[name]
+        segment = [frame for frame in source if frame[1][0] == command]
+        if len(segment) < 2:
+            problems.append(f"{name}：{command} 缺少输入或结果帧")
+            continue
+        if command == "ExtrudeCrv":
+            # The last offset frame is the closed wall profile used by the extrusion.
+            outlines = [frame for frame in source if frame[1][0] == "Offset"]
+            if not outlines:
+                problems.append(f"{name}：ExtrudeCrv 缺少闭合轮廓帧")
+                continue
+            segment.insert(0, (outlines[-1][0], (command, "以闭合的墙轮廓为输入"), SHOWCASE_STEP_MAX_MS))
+        for step, (path, (_, subtitle), duration) in enumerate(segment, start=1):
+            duration = SHOWCASE_RESULT_MS if step == len(segment) else min(duration, SHOWCASE_STEP_MAX_MS)
+            timeline.append((path, (f"{group} · {command}", subtitle, f"{index}/{total}"), duration))
+
+    if problems:
+        raise ValueError("总览缺少可用的演示帧：\n  " + "\n  ".join(problems))
+    return timeline
 
 
 def sample_frames(frames, stride):
@@ -122,6 +182,17 @@ def global_palette(frames, colors):
     return palette
 
 
+def draw_caption_text(canvas, label, font, point, ramp, anchor):
+    # Write palette indices directly from the glyph's antialias mask.
+    mask = Image.new("L", canvas.size)
+    ImageDraw.Draw(mask).text(point, label, font=font, fill=255, anchor=anchor)
+    levels = [round(alpha * GLYPH_STEPS / 255) for alpha in range(256)]
+    pixels = mask.point([ramp + level if level else 0 for level in levels])
+    ink = Image.frombytes("P", canvas.size, pixels.tobytes())
+    ink.putpalette(canvas.getpalette())
+    canvas.paste(ink, (0, 0), mask.point([255 if level else 0 for level in levels]))
+
+
 def caption_frame(view, labels, fonts):
     width, height = view.size
     scale = width / 800
@@ -132,19 +203,17 @@ def caption_frame(view, labels, fonts):
     bar.putpalette(palette)
     ImageDraw.Draw(bar).rectangle((0, 0, width - 1, max(1, round(scale))), fill=1)
 
-    # Write palette indices directly from the glyph's antialias mask.
+    right_space = 0
+    if len(labels) == 3:
+        progress = labels[2]
+        draw_caption_text(bar, progress, fonts[0], (width - margin, round(21 * scale)), 1, "rm")
+        right_space = fonts[0].getlength(progress) + margin
     for index, (label, font, y) in enumerate(zip(labels, fonts, (21, 51))):
-        mask = Image.new("L", bar.size)
-        draw = ImageDraw.Draw(mask)
-        if draw.textlength(label, font=font) > width - 2 * margin:
+        available = width - 2 * margin - (right_space if index == 0 else 0)
+        if font.getlength(label) > available:
             raise ValueError(f"字幕超出字幕条宽度: {label}")
-        draw.text((margin, round(y * scale)), label, font=font, fill=255, anchor="lm")
         ramp = 1 + index * GLYPH_STEPS
-        levels = [round(alpha * GLYPH_STEPS / 255) for alpha in range(256)]
-        pixels = mask.point([ramp + level if level else 0 for level in levels])
-        ink = Image.frombytes("P", bar.size, pixels.tobytes())
-        ink.putpalette(palette)
-        bar.paste(ink, (0, 0), mask.point([255 if level else 0 for level in levels]))
+        draw_caption_text(bar, label, font, (margin, round(y * scale)), ramp, "lm")
 
     frame = Image.new("P", (width, height + bar_height))
     frame.putpalette(palette)
@@ -153,16 +222,29 @@ def caption_frame(view, labels, fonts):
     return frame
 
 
+def title_frame(width, native_size, palette, labels, font_path):
+    height = round(native_size[1] * width / native_size[0]) + 76
+    frame = Image.new("P", (width, height), 0)
+    frame.putpalette(palette.getpalette())
+    title, subtitle = (ImageFont.truetype(str(font_path), size) for size in (54, 29))
+    draw_caption_text(frame, labels[0], title, (width // 2, height // 2 - 37), 1, "mm")
+    draw_caption_text(frame, labels[1], subtitle, (width // 2, height // 2 + 30), 1 + GLYPH_STEPS, "mm")
+    return frame
+
+
 def encode(frames, native_size, font_path, width, colors, stride):
     sampled = sample_frames(frames, stride)
     fonts = tuple(ImageFont.truetype(str(font_path), round(size * width / 800)) for size in (21, 24))
-    images = [read_view(path, width, native_size) for path, _, _ in sampled]
-    palette = global_palette(images, colors)
+    images = [read_view(path, width, native_size) if path is not None else None for path, _, _ in sampled]
+    palette = global_palette([image for image in images if image is not None], colors)
     indexed, durations = [], []
     previous = None
     for image, (_, labels, duration) in zip(images, sampled):
-        view = image.quantize(palette=palette, dither=Image.Dither.NONE)
-        frame = caption_frame(view, labels, fonts)
+        if image is None:
+            frame = title_frame(width, native_size, palette, labels, font_path)
+        else:
+            view = image.quantize(palette=palette, dither=Image.Dither.NONE)
+            frame = caption_frame(view, labels, fonts)
         pixels = frame.tobytes()
         if pixels == previous:
             durations[-1] += duration
@@ -185,6 +267,20 @@ def make_one(frames, native_size, font_path, budget):
     raise ValueError(f"GIF 超过可用的 {budget:,} 字节")
 
 
+def make_showcase(frames, native_size, font_path, output):
+    duration = sum(frame[2] for frame in frames)
+    if duration > SHOWCASE_MAX_MS:
+        raise ValueError(f"总览时长 {duration / 1000:.2f} 秒，超过 60 秒")
+
+    for colors, stride in ((128, 1), (64, 1), (48, 2), (32, 3), (24, 4)):
+        data, count = encode(frames, native_size, font_path, 800, colors, stride)
+        if len(data) <= SHOWCASE_LIMIT:
+            write_gif(output / "showcase.gif", data)
+            print(f"showcase.gif  800 px，{count} 帧，{duration / 1000:.2f} 秒，{len(data):,} 字节")
+            return
+    raise ValueError(f"800 px 总览 GIF 超过 {SHOWCASE_LIMIT:,} 字节")
+
+
 def write_gif(destination, data):
     # Replace a prior GIF only after a complete encoding meets the budget.
     with NamedTemporaryFile(dir=destination.parent, prefix=".tbx-", suffix=".tmp", delete=False) as output:
@@ -200,26 +296,38 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frames", type=Path, default=Path("/tmp/tbx_demo_frames"), help="result.json 和帧所在目录")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "media", help="GIF 输出目录")
-    parser.add_argument("--only", nargs="+", help="只合成指定的演示目录名")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--only", nargs="+", help="只合成指定的演示目录名")
+    mode.add_argument("--showcase", action="store_true", help="合成涵盖 17 个命令的 showcase.gif")
     args = parser.parse_args()
 
     try:
         report = json.loads((args.frames / "result.json").read_text(encoding="utf-8"))
         demos = report["demos"]
         size = (report["width"], report["height"])
-        if report["version"] != 1 or not isinstance(demos, dict) or not demos or not all(
+        if report["version"] != 1 or not isinstance(demos, dict) or not all(
             isinstance(value, int) and value > 0 for value in size
         ):
             raise ValueError("不支持的报告格式或帧尺寸")
-        names = list(dict.fromkeys(args.only or demos))
-        if any(not NAME.fullmatch(name) or name not in demos for name in names):
-            raise ValueError("演示目录名无效，或未出现在报告中")
+        if args.showcase:
+            frames = showcase_frames(args.frames, demos)
+        else:
+            names = list(dict.fromkeys(args.only or demos))
+            if not names or any(not NAME.fullmatch(name) or name not in demos for name in names):
+                raise ValueError("演示目录名无效，或未出现在报告中")
         font_path = find_font()
         args.output.mkdir(exist_ok=True, parents=True)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"无法读取演示输入：{exc}\n")
 
     print(f"字幕字体：{font_path}")
+    if args.showcase:
+        try:
+            make_showcase(frames, size, font_path, args.output)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.exit(1, f"无法合成总览：{exc}\n")
+        return 0
+
     failed = False
     ready = []
     for name in names:

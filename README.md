@@ -4,6 +4,8 @@ Ben 工具箱是一个提供 Rhino 式命令的 SketchUp 扩展，适合熟悉 R
 
 Ben Toolbox brings Rhino-style modeling, editing, and measurement commands to SketchUp.
 
+![17 个命令一览](docs/media/showcase.gif)
+
 Ben 工具箱为 SketchUp 添加了 17 个建模、编辑、测量和实体布尔命令，可从扩展菜单、工具栏或自设快捷键启动。
 
 适用于 macOS 和 Windows 上的 SketchUp 桌面版。已在 macOS 的 SketchUp 2026 中验证，Windows 尚未实机验证。工具栏图标在 Mac 上使用 PDF，在 Windows 上使用 SVG。实体布尔运算需要 SketchUp Pro。
@@ -52,6 +54,12 @@ Ben 工具箱为 SketchUp 添加了 17 个建模、编辑、测量和实体布�
 
 ```sh
 /usr/bin/python3 -E docs/demo/make_gifs.py --frames /tmp/tbx_demo_frames
+```
+
+顶部的 17 个命令总览由同一批帧合成：
+
+```sh
+/usr/bin/python3 -E docs/demo/make_gifs.py --frames /tmp/tbx_demo_frames --showcase
 ```
 
 ## 安装
